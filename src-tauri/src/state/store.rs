@@ -96,15 +96,7 @@ impl Store {
                     }
                 }
                 // the whole session ended: its subagents go too
-                if h.event == "SessionEnd" {
-                    let kids: Vec<String> = self.agents.values().filter(|c| c.parent.as_deref() == Some(&parent_key)).map(|c| c.id.key()).collect();
-                    for k in kids {
-                        if let Some(c) = self.agents.get_mut(&k) {
-                            let before = fp(c); c.set_visible(Visible::Gone, now);
-                            if fp(c) != before { changes.push(Change::Updated(make_view(c, now))); }
-                        }
-                    }
-                }
+                changes.extend(self.retire_orphans(now));
                 changes
             }
             EventKind::Snapshot(list) => {
@@ -138,9 +130,25 @@ impl Store {
                         changes.push(Change::Updated(view));
                     }
                 }
+                // a session that dropped out of the poll (terminal closed, crash: no SessionEnd) takes its subagents along
+                changes.extend(self.retire_orphans(now));
                 changes
             }
         }
+    }
+
+    /// Subagents are never listed by the poll, so they only end through their parent: once the parent is gone
+    /// (or already removed) every child still showing goes too, or its window would stay forever.
+    fn retire_orphans(&mut self, now: Instant) -> Vec<Change> {
+        let live: HashSet<String> = self.agents.iter().filter(|(_, s)| s.visible != Visible::Gone).map(|(k, _)| k.clone()).collect();
+        let mut changes = vec![];
+        for c in self.agents.values_mut() {
+            let Some(p) = c.parent.as_deref() else { continue };
+            if c.visible == Visible::Gone || live.contains(p) { continue; }
+            c.set_visible(Visible::Gone, now);
+            changes.push(Change::Updated(make_view(c, now)));
+        }
+        changes
     }
 
     pub fn sweep(&mut self, now: Instant) -> Vec<Change> {
@@ -204,6 +212,19 @@ mod tests {
         assert_eq!(child.visible, Visible::Working, "polls never list subagents; they must not go missing");
         let ch = st.apply(&hook_ev("s1", "SessionEnd", None));
         assert!(ch.iter().any(|c| matches!(c, Change::Updated(v) if v.key == "h:s1/ag-1" && v.visible == Visible::Gone)));
+    }
+    #[test] fn children_go_when_their_parent_is_marked_missing_and_are_removed_with_it() {
+        // the terminal closed or claude crashed: no SessionEnd, the session just drops out of the poll
+        let mut st = Store::new();
+        st.apply(&sub_ev("s1", "SubagentStart", "ag-1", Some("Explore")));
+        st.apply(&snap(&[("s1", "n", PollStatus::Busy)]));
+        st.apply(&snap(&[]));
+        let ch = st.apply(&snap(&[]));
+        assert!(ch.iter().any(|c| matches!(c, Change::Updated(v) if v.key == "h:s1" && v.visible == Visible::Gone)));
+        assert!(ch.iter().any(|c| matches!(c, Change::Updated(v) if v.key == "h:s1/ag-1" && v.visible == Visible::Gone)));
+        let removed = st.sweep(Instant::now() + Duration::from_secs(11));
+        assert!(removed.iter().any(|c| matches!(c, Change::Removed(k) if k == "h:s1/ag-1")));
+        assert!(st.views(Instant::now()).is_empty());
     }
     fn snap(agents: &[(&str, &str, PollStatus)]) -> AgentEvent {
         AgentEvent { host: "h".into(), session_id: String::new(), at: Instant::now(),
